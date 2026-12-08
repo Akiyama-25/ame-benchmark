@@ -95,33 +95,40 @@ jobs:
           BASE_DIR="run_${{ github.run_id }}/baseline"
           CAND_DIR="run_${{ github.run_id }}/candidate"
 
-          echo ">>> Running Baseline (${{ inputs.baseline_tag }})..."
-          gcloud firebase test android run \
-            --type instrumentation \
-            --app apks/baseline.apk \
-            --test apks/benchmark.apk \
-            --device model="${DEV_MODEL}",version="${DEV_VER}",locale=zh_CN,orientation=portrait \
-            --environment-variables additionalTestOutputDir=/sdcard/Download/benchmark,androidx.benchmark.suppressErrors=NOT-PROFILEABLE \
-            --directories-to-pull /sdcard/Download/benchmark \
-            --results-dir "$BASE_DIR" \
-            --timeout 15m
+          SUPPRESS="NOT-PROFILEABLE,LOW-BATTERY,DEBUGGABLE,UNLOCKED"
+          run_ftl() {
+            local LABEL="$1"
+            local APK="$2"
+            local RES_DIR="$3"
+            local OUT_DIR="$4"
+            echo ">>> Running ${LABEL}..."
+            set +e
+            gcloud firebase test android run \
+              --type instrumentation \
+              --app "$APK" \
+              --test apks/benchmark.apk \
+              --device model="${DEV_MODEL}",version="${DEV_VER}",locale=zh_CN,orientation=portrait \
+              --environment-variables "additionalTestOutputDir=/sdcard/Download/benchmark,androidx.benchmark.suppressErrors=${SUPPRESS}" \
+              --directories-to-pull /sdcard/Download/benchmark \
+              --results-dir "$RES_DIR" \
+              --timeout 15m 2>&1 | tee "ftl_${LABEL}.log"
+            local RC=${PIPESTATUS[0]}
+            set -e
+            mkdir -p "$OUT_DIR"
+            local BUCKET_URL
+            BUCKET_URL=$(grep -oE 'https://console\.developers\.google\.com/storage/browser/[^/]+' "ftl_${LABEL}.log" | head -n 1 | sed 's|https://console.developers.google.com/storage/browser/|gs://|' || true)
+            if [ -n "$BUCKET_URL" ]; then
+              gcloud storage cp -r "${BUCKET_URL}/${RES_DIR}/**" "$OUT_DIR/" 2>/dev/null || true
+            fi
+            if [ "$RC" -ne 0 ]; then
+              echo ">>> ${LABEL} failed with exit code $RC. Dumping JUnit XML:"
+              find "$OUT_DIR" -name "test_result_*.xml" -exec cat {} + || true
+              exit "$RC"
+            fi
+          }
 
-          echo ">>> Running Candidate (latest)..."
-          gcloud firebase test android run \
-            --type instrumentation \
-            --app apks/candidate.apk \
-            --test apks/benchmark.apk \
-            --device model="${DEV_MODEL}",version="${DEV_VER}",locale=zh_CN,orientation=portrait \
-            --environment-variables additionalTestOutputDir=/sdcard/Download/benchmark,androidx.benchmark.suppressErrors=NOT-PROFILEABLE \
-            --directories-to-pull /sdcard/Download/benchmark \
-            --results-dir "$CAND_DIR" \
-            --timeout 15m
-
-          mkdir -p results/baseline results/candidate
-          for b in $(gcloud storage ls 2>/dev/null | grep "test-lab-" || true); do
-            gcloud storage cp -r "${b}${BASE_DIR}/**" results/baseline/ 2>/dev/null || true
-            gcloud storage cp -r "${b}${CAND_DIR}/**" results/candidate/ 2>/dev/null || true
-          done
+          run_ftl "baseline" "apks/baseline.apk" "$BASE_DIR" "results/baseline"
+          run_ftl "candidate" "apks/candidate.apk" "$CAND_DIR" "results/candidate"
 
       - name: Generate Comparison Report
         run: |

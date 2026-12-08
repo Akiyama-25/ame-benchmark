@@ -49,7 +49,7 @@ class PowerBenchmark {
             PowerMetric(PowerMetric.Type.Energy()),
             FrameTimingMetric()
         ),
-        compilationMode = CompilationMode.Partial(),
+        compilationMode = CompilationMode.None(),
         iterations = 3,
         setupBlock = {
             pressHome()
@@ -72,7 +72,7 @@ class PowerBenchmark {
             PowerMetric(PowerMetric.Type.Energy()),
             FrameTimingMetric()
         ),
-        compilationMode = CompilationMode.Partial(),
+        compilationMode = CompilationMode.None(),
         iterations = 3,
         setupBlock = {
             pressHome()
