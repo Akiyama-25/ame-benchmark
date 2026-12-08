@@ -100,7 +100,7 @@ jobs:
             --environment-variables additionalTestOutputDir=/sdcard/Download/benchmark,androidx.benchmark.suppressErrors=NOT-PROFILEABLE \
             --directories-to-pull /sdcard/Download/benchmark \
             --results-dir "$BASE_DIR" \
-            --timeout 15m || true
+            --timeout 15m
 
           echo ">>> Running Candidate (latest)..."
           gcloud firebase test android run \
@@ -111,7 +111,7 @@ jobs:
             --environment-variables additionalTestOutputDir=/sdcard/Download/benchmark,androidx.benchmark.suppressErrors=NOT-PROFILEABLE \
             --directories-to-pull /sdcard/Download/benchmark \
             --results-dir "$CAND_DIR" \
-            --timeout 15m || true
+            --timeout 15m
 
           mkdir -p results/baseline results/candidate
           for b in $(gcloud storage ls 2>/dev/null | grep "test-lab-" || true); do
