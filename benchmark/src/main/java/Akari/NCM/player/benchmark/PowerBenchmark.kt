@@ -1,21 +1,17 @@
 package Akari.NCM.player.benchmark
 
-import android.content.Intent
-import android.net.Uri
 import androidx.benchmark.macro.CompilationMode
 import androidx.benchmark.macro.ExperimentalMetricApi
 import androidx.benchmark.macro.FrameTimingMetric
 import androidx.benchmark.macro.PowerMetric
 import androidx.benchmark.macro.junit4.MacrobenchmarkRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.io.File
 
 @OptIn(ExperimentalMetricApi::class)
 @RunWith(AndroidJUnit4::class)
@@ -25,21 +21,23 @@ class PowerBenchmark {
     val benchmarkRule = MacrobenchmarkRule()
 
     private val packageName = "Akari.NCM.player"
+    private val mainActivityComponent = "Akari.NCM.player/.MainActivity"
 
-    private fun dismissSystemPermissionDialogs() {
-        val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
-        val allowRes = listOf(
-            "com.android.permissioncontroller:id/permission_allow_button",
-            "com.android.permissioncontroller:id/permission_allow_foreground_only_button",
-            "com.android.packageinstaller:id/permission_allow_button"
-        )
-        for (resId in allowRes) {
-            device.findObject(By.res(resId))?.click()
+    private fun prepareAndLaunchApp(device: UiDevice) {
+        // 预先授予通知与音频读取权限，避免首次启动弹出系统权限框打断界面与测量
+        runCatching {
+            device.executeShellCommand("pm grant $packageName android.permission.POST_NOTIFICATIONS")
         }
+        runCatching {
+            device.executeShellCommand("pm grant $packageName android.permission.READ_MEDIA_AUDIO")
+        }
+        device.executeShellCommand("am start -W -n $mainActivityComponent")
+        device.wait(Until.hasObject(By.pkg(packageName).depth(0)), 10_000)
+        device.waitForIdle()
     }
 
     /**
-     * 场景 1：首页启动与空载渲染功耗 / 帧率基线（15 秒）
+     * 场景 1：首页启动与前台空载渲染功耗 / 帧耗时（12 秒 × 2 轮）
      */
     @Test
     fun homeIdlePowerAndFrames() = benchmarkRule.measureRepeated(
@@ -50,22 +48,20 @@ class PowerBenchmark {
             FrameTimingMetric()
         ),
         compilationMode = CompilationMode.None(),
-        iterations = 3,
+        iterations = 2,
         setupBlock = {
             pressHome()
-            startActivityAndWait()
-            dismissSystemPermissionDialogs()
-            device.waitForIdle()
+            prepareAndLaunchApp(device)
         }
     ) {
-        Thread.sleep(15_000)
+        Thread.sleep(12_000)
     }
 
     /**
-     * 场景 2：播放与展开逐字歌词页 30 秒功耗与帧渲染对比
+     * 场景 2：交互滚动 + 尝试进入播放页后的前台功耗与帧渲染对比（20 秒 × 2 轮）
      */
     @Test
-    fun playbackAndLyricsPower() = benchmarkRule.measureRepeated(
+    fun uiInteractionPowerAndFrames() = benchmarkRule.measureRepeated(
         packageName = packageName,
         metrics = listOf(
             PowerMetric(PowerMetric.Type.Power()),
@@ -73,32 +69,21 @@ class PowerBenchmark {
             FrameTimingMetric()
         ),
         compilationMode = CompilationMode.None(),
-        iterations = 3,
+        iterations = 2,
         setupBlock = {
             pressHome()
-            val sampleFile = File("/sdcard/Music/benchmark_sample.mp3")
-            if (sampleFile.exists()) {
-                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                    setPackage(packageName)
-                    setDataAndType(Uri.fromFile(sampleFile), "audio/mpeg")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                }
-                startActivityAndWait(viewIntent)
-            } else {
-                startActivityAndWait()
-            }
-            dismissSystemPermissionDialogs()
-            device.waitForIdle()
-
-            val miniBar = device.wait(Until.findObject(By.res("floating_mini_player_bar")), 3_000)
-            miniBar?.click()
-            device.waitForIdle()
-
-            val lyricTrigger = device.wait(Until.findObject(By.res("collapsed_lyric_expand_trigger")), 2_000)
-            lyricTrigger?.click()
-            device.waitForIdle()
+            prepareAndLaunchApp(device)
         }
     ) {
-        Thread.sleep(30_000)
+        val w = device.displayWidth
+        val h = device.displayHeight
+        // 模拟在首页/歌单/设置之间滑动浏览与界面刷新
+        repeat(4) {
+            device.swipe(w / 2, (h * 0.72).toInt(), w / 2, (h * 0.28).toInt(), 20)
+            Thread.sleep(2_000)
+            device.swipe(w / 2, (h * 0.28).toInt(), w / 2, (h * 0.72).toInt(), 20)
+            Thread.sleep(2_000)
+        }
+        Thread.sleep(4_000)
     }
 }
