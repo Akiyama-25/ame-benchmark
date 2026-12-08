@@ -8,13 +8,13 @@ on:
         required: true
         default: "hana-d01f4"
       device_model:
-        description: "Firebase Test Lab device model (Pixel 6+ recommended for ODPM power rails)"
+        description: "Firebase Test Lab device model (or 'auto' to pick available physical Pixel 6+)"
         required: true
-        default: "panther"
+        default: "auto"
       android_version:
-        description: "Android API level"
+        description: "Android API level (or 'auto' to pick latest supported OS for the device)"
         required: true
-        default: "34"
+        default: "auto"
       baseline_tag:
         description: "Baseline release tag in Akiyama-25/Ame-Player"
         required: true
@@ -88,6 +88,42 @@ jobs:
         run: |
           set -euo pipefail
           gcloud config set project "${{ inputs.firebase_project_id }}"
+          MODELS_JSON=$(gcloud firebase test android models list --format=json)
+          SELECTED=$(python3 -c '
+import json, sys
+models = json.loads(sys.argv[1])
+req_model = sys.argv[2].strip()
+req_ver = sys.argv[3].strip()
+preferred = ["tokay", "caiman", "komodo", "shiba", "husky", "akita", "panther", "cheetah", "lynx", "oriole", "raven", "bluejay"]
+phys = [m for m in models if m.get("form") == "PHYSICAL" and m.get("supportedVersionIds")]
+chosen = None
+if req_model and req_model != "auto":
+    for m in phys:
+        if m.get("id") == req_model:
+            chosen = m
+            break
+if chosen is None:
+    by_id = {m.get("id"): m for m in phys}
+    for pid in preferred:
+        if pid in by_id:
+            chosen = by_id[pid]
+            break
+if chosen is None:
+    for m in phys:
+        if "pixel" in (m.get("name") or "").lower():
+            chosen = m
+            break
+if chosen is None and phys:
+    chosen = phys[0]
+if chosen is None:
+    sys.exit("No physical Android devices available in Firebase Test Lab")
+vers = sorted(chosen["supportedVersionIds"], key=lambda v: int(v) if v.isdigit() else 0)
+ver = req_ver if (req_ver and req_ver != "auto" and req_ver in vers) else vers[-1]
+print(f"{chosen['id']} {ver} {chosen.get('name', '')}")
+' "$MODELS_JSON" "${{ inputs.device_model }}" "${{ inputs.android_version }}")
+          read -r DEV_MODEL DEV_VER DEV_NAME <<< "$SELECTED"
+          echo ">>> Selected physical device: model=$DEV_MODEL, version=$DEV_VER ($DEV_NAME)"
+
           BASE_DIR="run_${{ github.run_id }}/baseline"
           CAND_DIR="run_${{ github.run_id }}/candidate"
 
@@ -96,7 +132,7 @@ jobs:
             --type instrumentation \
             --app apks/baseline.apk \
             --test apks/benchmark.apk \
-            --device model=${{ inputs.device_model }},version=${{ inputs.android_version }},locale=zh_CN,orientation=portrait \
+            --device model="${DEV_MODEL}",version="${DEV_VER}",locale=zh_CN,orientation=portrait \
             --environment-variables additionalTestOutputDir=/sdcard/Download/benchmark,androidx.benchmark.suppressErrors=NOT-PROFILEABLE \
             --directories-to-pull /sdcard/Download/benchmark \
             --results-dir "$BASE_DIR" \
@@ -107,7 +143,7 @@ jobs:
             --type instrumentation \
             --app apks/candidate.apk \
             --test apks/benchmark.apk \
-            --device model=${{ inputs.device_model }},version=${{ inputs.android_version }},locale=zh_CN,orientation=portrait \
+            --device model="${DEV_MODEL}",version="${DEV_VER}",locale=zh_CN,orientation=portrait \
             --environment-variables additionalTestOutputDir=/sdcard/Download/benchmark,androidx.benchmark.suppressErrors=NOT-PROFILEABLE \
             --directories-to-pull /sdcard/Download/benchmark \
             --results-dir "$CAND_DIR" \
