@@ -32,6 +32,7 @@ jobs:
   benchmark:
     name: Build Benchmark & Run on Firebase Test Lab
     runs-on: ubuntu-latest
+    environment: ame
     steps:
       - name: Checkout ame-benchmark
         uses: actions/checkout@v4
