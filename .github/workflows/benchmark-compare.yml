@@ -1,0 +1,133 @@
+name: Firebase Test Lab Power Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      firebase_project_id:
+        description: "Firebase / GCP Project ID"
+        required: true
+        default: "hana-d01f4"
+      device_model:
+        description: "Firebase Test Lab device model (Pixel 6+ recommended for ODPM power rails)"
+        required: true
+        default: "panther"
+      android_version:
+        description: "Android API level"
+        required: true
+        default: "34"
+      baseline_tag:
+        description: "Baseline release tag in Akiyama-25/Ame-Player"
+        required: true
+        default: "release-0.7"
+      candidate_run_id:
+        description: "Ame-Player Action Run ID for candidate APK (leave blank for latest main Build Signed APK)"
+        required: false
+        default: ""
+      candidate_apk_url:
+        description: "Optional direct URL to candidate APK (overrides candidate_run_id)"
+        required: false
+        default: ""
+
+jobs:
+  benchmark:
+    name: Build Benchmark & Run on Firebase Test Lab
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout ame-benchmark
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle 9.5.0
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.5.0"
+
+      - name: Build benchmark instrumentation APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :benchmark:assembleBenchmark --no-daemon --stacktrace
+          mkdir -p apks
+          cp benchmark/build/outputs/apk/benchmark/*.apk apks/benchmark.apk
+
+      - name: Download Baseline (release-0.7) and Candidate APKs
+        env:
+          GH_TOKEN: ${{ secrets.GH_READ_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o apks/baseline.apk \
+            "https://github.com/Akiyama-25/Ame-Player/releases/download/${{ inputs.baseline_tag }}/Ame-Player-${{ inputs.baseline_tag }}-signed.apk"
+
+          if [ -n "${{ inputs.candidate_apk_url }}" ]; then
+            curl -fsSL -o apks/candidate.apk "${{ inputs.candidate_apk_url }}"
+          else
+            RUN_ID="${{ inputs.candidate_run_id }}"
+            if [ -z "$RUN_ID" ]; then
+              RUN_ID=$(gh run list -R Akiyama-25/Ame-Player -w "Build Signed APK" -b main -s success -L 1 --json databaseId --jq '.[0].databaseId')
+            fi
+            echo "Downloading candidate artifact from run: $RUN_ID"
+            gh run download "$RUN_ID" -R Akiyama-25/Ame-Player -n Ame-Player-Standard-signed -D apks/candidate_dir
+            cp apks/candidate_dir/*.apk apks/candidate.apk
+          fi
+          ls -lh apks/
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Run Baseline & Candidate on Firebase Test Lab
+        run: |
+          set -euo pipefail
+          gcloud config set project "${{ inputs.firebase_project_id }}"
+          BASE_DIR="run_${{ github.run_id }}/baseline"
+          CAND_DIR="run_${{ github.run_id }}/candidate"
+
+          echo ">>> Running Baseline (${{ inputs.baseline_tag }})..."
+          gcloud firebase test android run \
+            --type instrumentation \
+            --app apks/baseline.apk \
+            --test apks/benchmark.apk \
+            --device model=${{ inputs.device_model }},version=${{ inputs.android_version }},locale=zh_CN,orientation=portrait \
+            --environment-variables additionalTestOutputDir=/sdcard/Download/benchmark,androidx.benchmark.suppressErrors=NOT-PROFILEABLE \
+            --directories-to-pull /sdcard/Download/benchmark \
+            --results-dir "$BASE_DIR" \
+            --timeout 15m || true
+
+          echo ">>> Running Candidate (latest)..."
+          gcloud firebase test android run \
+            --type instrumentation \
+            --app apks/candidate.apk \
+            --test apks/benchmark.apk \
+            --device model=${{ inputs.device_model }},version=${{ inputs.android_version }},locale=zh_CN,orientation=portrait \
+            --environment-variables additionalTestOutputDir=/sdcard/Download/benchmark,androidx.benchmark.suppressErrors=NOT-PROFILEABLE \
+            --directories-to-pull /sdcard/Download/benchmark \
+            --results-dir "$CAND_DIR" \
+            --timeout 15m || true
+
+          mkdir -p results/baseline results/candidate
+          for b in $(gcloud storage ls 2>/dev/null | grep "test-lab-" || true); do
+            gcloud storage cp -r "${b}${BASE_DIR}/**" results/baseline/ 2>/dev/null || true
+            gcloud storage cp -r "${b}${CAND_DIR}/**" results/candidate/ 2>/dev/null || true
+          done
+
+      - name: Generate Comparison Report
+        run: |
+          python3 scripts/summarize_benchmark.py results/baseline results/candidate | tee comparison_report.md
+          cat comparison_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Benchmark Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: |
+            results/
+            comparison_report.md
