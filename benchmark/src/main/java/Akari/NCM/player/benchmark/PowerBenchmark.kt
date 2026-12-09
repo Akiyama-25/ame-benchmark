@@ -1,5 +1,6 @@
 package Akari.NCM.player.benchmark
 
+import android.util.Log
 import androidx.benchmark.macro.CompilationMode
 import androidx.benchmark.macro.FrameTimingMetric
 import androidx.benchmark.macro.junit4.MacrobenchmarkRule
@@ -19,7 +20,7 @@ class PowerBenchmark {
 
     private val packageName = "Akari.NCM.player"
     private val mainActivityComponent = "Akari.NCM.player/.MainActivity"
-    private val outputDir = "/sdcard/Download/benchmark"
+    private val logTag = "AME_BENCH_STATS"
 
     private data class CpuSnapshot(
         val pid: Int,
@@ -30,12 +31,13 @@ class PowerBenchmark {
 
     private fun prepareAndLaunchApp(device: UiDevice) {
         runCatching {
-            device.executeShellCommand("mkdir -p $outputDir")
             device.executeShellCommand("pm grant $packageName android.permission.POST_NOTIFICATIONS")
             device.executeShellCommand("pm grant $packageName android.permission.READ_MEDIA_AUDIO")
-            // 通知 MediaStore 扫描推送进来的测试音频，方便 DocumentsUI 立即可见
-            device.executeShellCommand("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/AmeBench/bench_track.wav")
-            device.executeShellCommand("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Music/AmeBench/bench_track.wav")
+        }
+        // 确保不会卡在系统文件选择器等其他 Activity 上
+        if (device.currentPackageName == "com.google.android.documentsui") {
+            device.pressBack()
+            Thread.sleep(600)
         }
         device.executeShellCommand("am start -W -n $mainActivityComponent")
         device.wait(Until.hasObject(By.pkg(packageName).depth(0)), 10_000)
@@ -46,7 +48,7 @@ class PowerBenchmark {
         for (text in candidates) {
             val obj = device.wait(Until.findObject(By.text(text)), timeoutMs)
                 ?: device.findObject(By.textContains(text))
-            if (obj != null) {
+            if (obj != null && obj.isEnabled) {
                 obj.click()
                 device.waitForIdle()
                 return true
@@ -65,71 +67,71 @@ class PowerBenchmark {
         return slice.contains("state=3") || slice.contains("STATE_PLAYING")
     }
 
-    private fun navigateSafToAmeBench(device: UiDevice): Boolean {
-        // 在 Android DocumentsUI (zh_CN / en) 中选择 AmeBench 目录并授权
-        for (step in 0 until 6) {
+    private fun authorizeAmeBenchFolderViaSaf(device: UiDevice): Boolean {
+        Thread.sleep(1_500)
+        // 情况 A：根目录已直接可见 AmeBench
+        val existing = device.findObject(By.text("AmeBench"))
+        if (existing != null) {
+            existing.click()
             Thread.sleep(1_200)
-            val benchDir = device.findObject(By.text("AmeBench"))
-            if (benchDir != null) {
-                benchDir.click()
-                Thread.sleep(1_200)
+            if (clickFirstText(device, listOf("使用此文件夹", "USE THIS FOLDER", "Use this folder"), 3_000)) {
+                Thread.sleep(1_000)
+                clickFirstText(device, listOf("允许", "ALLOW", "Allow"), 3_000)
+                Thread.sleep(2_000)
+                return true
+            }
+        }
+
+        // 情况 B：Android 16 FTL ExternalStorageProvider 隐藏了根目录既有文件夹 -> 直接点“新建文件夹”创建 AmeBench
+        if (clickFirstText(device, listOf("新建文件夹", "New folder", "NEW FOLDER"), 3_000)) {
+            Thread.sleep(1_000)
+            val edit = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 3_000)
+            if (edit != null) {
+                edit.text = "AmeBench"
+                Thread.sleep(500)
+                clickFirstText(device, listOf("确定", "OK", "创建", "Create"), 3_000)
+                Thread.sleep(1_500)
                 if (clickFirstText(device, listOf("使用此文件夹", "USE THIS FOLDER", "Use this folder"), 3_000)) {
                     Thread.sleep(1_000)
                     clickFirstText(device, listOf("允许", "ALLOW", "Allow"), 3_000)
-                    Thread.sleep(2_500)
+                    Thread.sleep(2_000)
                     return true
                 }
             }
+        }
 
-            // 如果当前已在 Download 或 Music 目录里还没看到 AmeBench，尝试进入子目录
-            val downloadDir = device.findObject(By.text("Download"))
-                ?: device.findObject(By.text("下载"))
-            if (downloadDir != null) {
-                downloadDir.click()
-                continue
-            }
-            val musicDir = device.findObject(By.text("Music"))
-                ?: device.findObject(By.text("音乐"))
-            if (musicDir != null) {
-                musicDir.click()
-                continue
-            }
-
-            // 打开左侧抽屉切换到内部存储或下载目录
-            val drawer = device.findObject(By.descContains("显示根目录"))
-                ?: device.findObject(By.descContains("Show roots"))
-                ?: device.findObject(By.descContains("根目录"))
-            if (drawer != null) {
-                drawer.click()
-                Thread.sleep(1_000)
-                val rootItem = device.findObject(By.text("下载"))
-                    ?: device.findObject(By.text("Downloads"))
-                    ?: device.findObject(By.textContains("Pixel"))
-                    ?: device.findObject(By.textContains("内部存储"))
-                if (rootItem != null) {
-                    rootItem.click()
-                    continue
-                }
+        // 失败则退出 DocumentsUI，绝不阻塞在文件选择器上
+        repeat(3) {
+            if (device.currentPackageName == "com.google.android.documentsui") {
+                device.pressBack()
+                Thread.sleep(500)
             }
         }
         return false
     }
 
+    private fun copyBenchMediaToAuthorizedDir(device: UiDevice) {
+        val files = listOf("bench_track.wav", "bench_track.lrc", "bench_track.png")
+        for (name in files) {
+            runCatching {
+                device.executeShellCommand("cp /sdcard/Download/AmeBench/$name /sdcard/AmeBench/$name")
+            }
+        }
+    }
+
     private fun ensureLocalTrackImportedAndPlaying(device: UiDevice): Boolean {
-        // 若已在播放，直接拉起播放页
         if (isAudioPlaying(device)) {
             device.executeShellCommand("am start -n $mainActivityComponent --ez open_player true")
             Thread.sleep(1_500)
             return true
         }
 
-        // 先检查歌单页是否已有“本地扫描文件夹”
+        // 先看歌单页是否已有“本地扫描文件夹”
         clickFirstText(device, listOf("歌单"), 2_000)
         Thread.sleep(800)
         var folderPlaylist = device.wait(Until.findObject(By.text("本地扫描文件夹")), 1_500)
 
         if (folderPlaylist == null) {
-            // 进入设置 -> 本地音乐 -> 添加本地文件夹
             val settingsBtn = device.wait(Until.findObject(By.desc("设置")), 3_000)
             if (settingsBtn != null) {
                 settingsBtn.click()
@@ -137,13 +139,23 @@ class PowerBenchmark {
                 if (clickFirstText(device, listOf("本地音乐"), 3_000)) {
                     Thread.sleep(800)
                     if (clickFirstText(device, listOf("添加本地文件夹"), 3_000)) {
-                        navigateSafToAmeBench(device)
+                        val authorized = authorizeAmeBenchFolderViaSaf(device)
+                        if (authorized) {
+                            copyBenchMediaToAuthorizedDir(device)
+                            Thread.sleep(800)
+                            clickFirstText(device, listOf("重新扫描本地文件"), 3_000)
+                            Thread.sleep(3_000)
+                        }
                     }
                 }
             }
-            // 返回主界面并切到歌单页等待扫描完成
-            device.executeShellCommand("am start -W -n $mainActivityComponent")
-            Thread.sleep(2_500)
+            // 返回主界面
+            repeat(3) {
+                if (device.findObject(By.text("歌单")) == null) {
+                    device.pressBack()
+                    Thread.sleep(600)
+                }
+            }
             clickFirstText(device, listOf("歌单"), 2_500)
             Thread.sleep(1_500)
             folderPlaylist = device.wait(Until.findObject(By.text("本地扫描文件夹")), 4_000)
@@ -160,14 +172,14 @@ class PowerBenchmark {
             }
         }
 
-        // 打开全屏播放页（含模糊封面 + 歌词）
+        // 打开播放页
         device.executeShellCommand("am start -n $mainActivityComponent --ez open_player true")
         Thread.sleep(1_500)
 
         // 尝试点击歌词区域展开全屏逐字歌词
         val lyricTrigger = device.findObject(By.textContains("Ame Player"))
             ?: device.findObject(By.textContains("Benchmark"))
-            ?: device.findObject(By.textContains("歌词"))
+            ?: device.findObject(By.textContains("Testing"))
         lyricTrigger?.click()
         Thread.sleep(800)
 
@@ -188,10 +200,24 @@ class PowerBenchmark {
             return CpuSnapshot(pid, 0L, 0L, now)
         }
         val fields = stat.substring(closeParen + 2).trim().split(Regex("\\s+"))
-        // fields[0] = state (field 3), so field 14 (utime) is index 11, field 15 (stime) is index 12
         val utime = fields.getOrNull(11)?.toLongOrNull() ?: 0L
         val stime = fields.getOrNull(12)?.toLongOrNull() ?: 0L
         return CpuSnapshot(pid, utime, stime, now)
+    }
+
+    private fun parseDurationMs(text: String): Double {
+        var total = 0.0
+        val regex = Regex("(\\d+(?:\\.\\d+)?)\\s*(h|m|s|ms)\\b")
+        for (m in regex.findAll(text)) {
+            val v = m.groupValues[1].toDoubleOrNull() ?: 0.0
+            total += when (m.groupValues[2]) {
+                "h" -> v * 3_600_000.0
+                "m" -> v * 60_000.0
+                "s" -> v * 1_000.0
+                else -> v
+            }
+        }
+        return total
     }
 
     private fun resetCollectors(device: UiDevice) {
@@ -201,7 +227,7 @@ class PowerBenchmark {
         }
     }
 
-    private fun dumpCollectors(
+    private fun logCollectedMetrics(
         device: UiDevice,
         scenario: String,
         iter: Int,
@@ -211,38 +237,74 @@ class PowerBenchmark {
     ) {
         val wallMs = (endCpu.wallTimeMs - startCpu.wallTimeMs).coerceAtLeast(1L)
         val samePid = startCpu.pid > 0 && startCpu.pid == endCpu.pid
-        // Android USER_HZ = 100 -> 1 tick = 10 ms
         val utimeMs = if (samePid) (endCpu.utimeTicks - startCpu.utimeTicks).coerceAtLeast(0L) * 10L else -1L
         val stimeMs = if (samePid) (endCpu.stimeTicks - startCpu.stimeTicks).coerceAtLeast(0L) * 10L else -1L
         val totalCpuMs = if (samePid) utimeMs + stimeMs else -1L
         val cpuPct = if (samePid) (totalCpuMs * 100.0 / wallMs) else -1.0
 
-        val jsonPayload = """
-            {
-              "scenario": "$scenario",
-              "iteration": $iter,
-              "pid": ${endCpu.pid},
-              "samePid": $samePid,
-              "playbackActive": $playbackActive,
-              "wallMs": $wallMs,
-              "procUtimeMs": $utimeMs,
-              "procStimeMs": $stimeMs,
-              "procTotalCpuMs": $totalCpuMs,
-              "procCpuPercent": ${"%.2f".format(cpuPct)}
-            }
-        """.trimIndent()
+        val bsOut = runCatching {
+            device.executeShellCommand("dumpsys batterystats $packageName")
+        }.getOrDefault("")
+        val gfxOut = runCatching {
+            device.executeShellCommand("dumpsys gfxinfo $packageName")
+        }.getOrDefault("")
 
-        runCatching {
-            device.executeShellCommand("mkdir -p $outputDir")
-            device.executeShellCommand("sh -c 'cat <<\"EOF\" > $outputDir/power_stats_${scenario}_iter${iter}.json\n$jsonPayload\nEOF'")
-            device.executeShellCommand("sh -c 'dumpsys batterystats $packageName > $outputDir/batterystats_${scenario}_iter${iter}.txt'")
-            device.executeShellCommand("sh -c 'dumpsys gfxinfo $packageName > $outputDir/gfxinfo_${scenario}_iter${iter}.txt'")
+        val bsPowerMah = Regex("Uid\\s+u\\d+a\\d+\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)\\s*\\(")
+            .find(bsOut)?.groupValues?.get(1)?.toDoubleOrNull() ?: -1.0
+
+        var bsCpuUserMs = -1.0
+        var bsCpuSysMs = -1.0
+        val mCpu1 = Regex("Total cpu time:\\s*u=([^\\n]+?)\\s+s=([^\\n]+)").find(bsOut)
+        if (mCpu1 != null) {
+            bsCpuUserMs = parseDurationMs(mCpu1.groupValues[1])
+            bsCpuSysMs = parseDurationMs(mCpu1.groupValues[2])
+        } else {
+            val mCpu2 = Regex("CPU:\\s*([^\\n+]+?)\\s+usr\\s*\\+\\s*([^\\n]+?)\\s+krn").find(bsOut)
+            if (mCpu2 != null) {
+                bsCpuUserMs = parseDurationMs(mCpu2.groupValues[1])
+                bsCpuSysMs = parseDurationMs(mCpu2.groupValues[2])
+            }
         }
+        val bsCpuTotalMs = if (bsCpuUserMs >= 0 && bsCpuSysMs >= 0) bsCpuUserMs + bsCpuSysMs else -1.0
+
+        val bsAudioMs = Regex("(?m)^\\s*Audio:\\s*([^\\n]+?)\\s+realtime")
+            .find(bsOut)?.groupValues?.get(1)?.let { parseDurationMs(it) } ?: -1.0
+
+        val bsWakelockMs = Regex("Total wake lock time:\\s*([^\\n]+)")
+            .find(bsOut)?.groupValues?.get(1)?.let { parseDurationMs(it) }
+            ?: run {
+                val matches = Regex("Wake lock [^:]+:\\s*([^\\n]+?)\\s+partial").findAll(bsOut).toList()
+                if (matches.isNotEmpty()) matches.sumOf { parseDurationMs(it.groupValues[1]) } else -1.0
+            }
+
+        val gfxTotalFrames = Regex("Total frames rendered:\\s*(\\d+)")
+            .find(gfxOut)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+        val gfxJankyPct = Regex("Janky frames:\\s*\\d+\\s*\\(([0-9.]+)%\\)")
+            .find(gfxOut)?.groupValues?.get(1)?.toDoubleOrNull() ?: -1.0
+
+        val jsonLine = "{" +
+            "\"scenario\":\"$scenario\"," +
+            "\"iteration\":$iter," +
+            "\"pid\":${endCpu.pid}," +
+            "\"samePid\":$samePid," +
+            "\"playbackActive\":$playbackActive," +
+            "\"wallMs\":$wallMs," +
+            "\"procUtimeMs\":$utimeMs," +
+            "\"procStimeMs\":$stimeMs," +
+            "\"procTotalCpuMs\":$totalCpuMs," +
+            "\"procCpuPercent\":${"%.2f".format(cpuPct)}," +
+            "\"bsPowerMah\":${"%.4f".format(bsPowerMah)}," +
+            "\"bsCpuTotalMs\":${"%.1f".format(bsCpuTotalMs)}," +
+            "\"bsAudioMs\":${"%.1f".format(bsAudioMs)}," +
+            "\"bsWakelockMs\":${"%.1f".format(bsWakelockMs)}," +
+            "\"gfxTotalFrames\":$gfxTotalFrames," +
+            "\"gfxJankyPct\":${"%.2f".format(gfxJankyPct)}" +
+            "}"
+        Log.i(logTag, jsonLine)
     }
 
     /**
      * 场景 1：播放页真实音频播放 + 逐字歌词 + 模糊封面（25 秒 × 2 轮）
-     * 同时采集 FrameTimingMetric、/proc/<pid>/stat CPU 耗时与 dumpsys batterystats UID 统计
      */
     @Test
     fun playbackLyricsPowerAndFrames() {
@@ -261,16 +323,20 @@ class PowerBenchmark {
             iter += 1
             resetCollectors(device)
             val startCpu = readCpuSnapshot(device)
-            Thread.sleep(25_000)
+            // 播放 25 秒，期间轻滑歌词/页面一次确保即使未触发播放也有帧样本不报错
+            val w = device.displayWidth
+            val h = device.displayHeight
+            Thread.sleep(10_000)
+            device.swipe(w / 2, (h * 0.65).toInt(), w / 2, (h * 0.45).toInt(), 20)
+            Thread.sleep(15_000)
             val endCpu = readCpuSnapshot(device)
             val playingAtEnd = isAudioPlaying(device) || playbackActive
-            dumpCollectors(device, "playbackLyricsPowerAndFrames", iter, startCpu, endCpu, playingAtEnd)
+            logCollectedMetrics(device, "playbackLyricsPowerAndFrames", iter, startCpu, endCpu, playingAtEnd)
         }
     }
 
     /**
      * 场景 2：首页滑动交互 + 空载渲染（16 秒 × 2 轮）
-     * 同时采集 FrameTimingMetric、/proc/<pid>/stat CPU 耗时与 dumpsys batterystats UID 统计
      */
     @Test
     fun uiInteractionPowerAndFrames() {
@@ -298,7 +364,7 @@ class PowerBenchmark {
             }
             Thread.sleep(4_000)
             val endCpu = readCpuSnapshot(device)
-            dumpCollectors(device, "uiInteractionPowerAndFrames", iter, startCpu, endCpu, false)
+            logCollectedMetrics(device, "uiInteractionPowerAndFrames", iter, startCpu, endCpu, false)
         }
     }
 }
