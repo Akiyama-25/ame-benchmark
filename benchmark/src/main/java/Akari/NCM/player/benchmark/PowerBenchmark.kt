@@ -32,12 +32,6 @@ class PowerBenchmark {
     private fun prepareAndLaunchApp(device: UiDevice) {
         runCatching {
             device.executeShellCommand("pm grant $packageName android.permission.POST_NOTIFICATIONS")
-            device.executeShellCommand("pm grant $packageName android.permission.READ_MEDIA_AUDIO")
-        }
-        // 确保不会卡在系统文件选择器等其他 Activity 上
-        if (device.currentPackageName == "com.google.android.documentsui") {
-            device.pressBack()
-            Thread.sleep(600)
         }
         device.executeShellCommand("am start -W -n $mainActivityComponent")
         device.wait(Until.hasObject(By.pkg(packageName).depth(0)), 10_000)
@@ -67,122 +61,71 @@ class PowerBenchmark {
         return slice.contains("state=3") || slice.contains("STATE_PLAYING")
     }
 
-    private fun authorizeAmeBenchFolderViaSaf(device: UiDevice): Boolean {
-        Thread.sleep(1_500)
-        // 情况 A：根目录已直接可见 AmeBench
-        val existing = device.findObject(By.text("AmeBench"))
-        if (existing != null) {
-            existing.click()
-            Thread.sleep(1_200)
-            if (clickFirstText(device, listOf("使用此文件夹", "USE THIS FOLDER", "Use this folder"), 3_000)) {
-                Thread.sleep(1_000)
-                clickFirstText(device, listOf("允许", "ALLOW", "Allow"), 3_000)
-                Thread.sleep(2_000)
-                return true
-            }
-        }
-
-        // 情况 B：Android 16 FTL ExternalStorageProvider 隐藏了根目录既有文件夹 -> 直接点“新建文件夹”创建 AmeBench
-        if (clickFirstText(device, listOf("新建文件夹", "New folder", "NEW FOLDER"), 3_000)) {
-            Thread.sleep(1_000)
-            val edit = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 3_000)
-            if (edit != null) {
-                edit.text = "AmeBench"
-                Thread.sleep(500)
-                clickFirstText(device, listOf("确定", "OK", "创建", "Create"), 3_000)
-                Thread.sleep(1_500)
-                if (clickFirstText(device, listOf("使用此文件夹", "USE THIS FOLDER", "Use this folder"), 3_000)) {
-                    Thread.sleep(1_000)
-                    clickFirstText(device, listOf("允许", "ALLOW", "Allow"), 3_000)
-                    Thread.sleep(2_000)
-                    return true
-                }
-            }
-        }
-
-        // 失败则退出 DocumentsUI，绝不阻塞在文件选择器上
-        repeat(3) {
-            if (device.currentPackageName == "com.google.android.documentsui") {
-                device.pressBack()
-                Thread.sleep(500)
-            }
-        }
-        return false
-    }
-
-    private fun copyBenchMediaToAuthorizedDir(device: UiDevice) {
-        val files = listOf("bench_track.wav", "bench_track.lrc", "bench_track.png")
-        for (name in files) {
-            runCatching {
-                device.executeShellCommand("cp /sdcard/Download/AmeBench/$name /sdcard/AmeBench/$name")
-            }
-        }
-    }
-
-    private fun ensureLocalTrackImportedAndPlaying(device: UiDevice): Boolean {
+    /**
+     * 通过内置搜索页直接点播一首免费在线歌曲，完全绕开 Android 16 SAF 目录限制，
+     * 并进入全屏播放页（真实音频解码 + 模糊封面 + 实时歌词）。
+     */
+    private fun startOnlineTrackPlayback(device: UiDevice): Boolean {
         if (isAudioPlaying(device)) {
             device.executeShellCommand("am start -n $mainActivityComponent --ez open_player true")
             Thread.sleep(1_500)
             return true
         }
 
-        // 先看歌单页是否已有“本地扫描文件夹”
-        clickFirstText(device, listOf("歌单"), 2_000)
-        Thread.sleep(800)
-        var folderPlaylist = device.wait(Until.findObject(By.text("本地扫描文件夹")), 1_500)
+        // 1. 点击顶栏搜索按钮
+        val searchBtn = device.wait(Until.findObject(By.desc("搜索")), 4_000)
+        if (searchBtn == null) {
+            Log.w(logTag, "Search button not found")
+            return false
+        }
+        searchBtn.click()
+        Thread.sleep(1_200)
 
-        if (folderPlaylist == null) {
-            val settingsBtn = device.wait(Until.findObject(By.desc("设置")), 3_000)
-            if (settingsBtn != null) {
-                settingsBtn.click()
+        // 2. 在搜索框输入歌曲名并提交搜索（Compose TextField 映射为 EditText）
+        val edit = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 4_000)
+        if (edit != null) {
+            edit.click()
+            Thread.sleep(400)
+            edit.text = "海阔天空"
+            Thread.sleep(500)
+            device.pressEnter()
+        } else {
+            // 兜底：若已自动聚焦，直接通过 ASCII 拼音搜索
+            device.executeShellCommand("input text haikuotiankong")
+            Thread.sleep(400)
+            device.pressEnter()
+        }
+        Thread.sleep(3_500)
+
+        // 3. 切到“单曲”标签页，确保列表顶部都是可直接点播的曲目
+        clickFirstText(device, listOf("单曲"), 3_000)
+        Thread.sleep(3_000)
+
+        // 收起软键盘避免遮挡结果列表
+        runCatching { device.pressBack() }
+        Thread.sleep(600)
+
+        // 4. 依次尝试点击前几首单曲，直到 media_session 进入 STATE_PLAYING (state=3)
+        val w = device.displayWidth
+        val h = device.displayHeight
+        val tapRatios = listOf(0.28, 0.38, 0.48, 0.58)
+        for (ratio in tapRatios) {
+            device.click(w / 2, (h * ratio).toInt())
+            // 等待在线解析 URL 与 ExoPlayer 缓冲起播
+            for (waitStep in 0 until 6) {
                 Thread.sleep(1_000)
-                if (clickFirstText(device, listOf("本地音乐"), 3_000)) {
-                    Thread.sleep(800)
-                    if (clickFirstText(device, listOf("添加本地文件夹"), 3_000)) {
-                        val authorized = authorizeAmeBenchFolderViaSaf(device)
-                        if (authorized) {
-                            copyBenchMediaToAuthorizedDir(device)
-                            Thread.sleep(800)
-                            clickFirstText(device, listOf("重新扫描本地文件"), 3_000)
-                            Thread.sleep(3_000)
-                        }
-                    }
+                if (isAudioPlaying(device)) {
+                    break
                 }
             }
-            // 返回主界面
-            repeat(3) {
-                if (device.findObject(By.text("歌单")) == null) {
-                    device.pressBack()
-                    Thread.sleep(600)
-                }
-            }
-            clickFirstText(device, listOf("歌单"), 2_500)
-            Thread.sleep(1_500)
-            folderPlaylist = device.wait(Until.findObject(By.text("本地扫描文件夹")), 4_000)
-        }
-
-        if (folderPlaylist != null) {
-            folderPlaylist.click()
-            Thread.sleep(1_200)
-            val track = device.wait(Until.findObject(By.textContains("bench_track")), 3_000)
-                ?: device.findObject(By.textContains("Ame Benchmark"))
-            if (track != null) {
-                track.click()
-                Thread.sleep(2_000)
+            if (isAudioPlaying(device)) {
+                break
             }
         }
 
-        // 打开播放页
+        // 5. 拉起全屏播放页（带封面模糊背景与实时歌词）
         device.executeShellCommand("am start -n $mainActivityComponent --ez open_player true")
-        Thread.sleep(1_500)
-
-        // 尝试点击歌词区域展开全屏逐字歌词
-        val lyricTrigger = device.findObject(By.textContains("Ame Player"))
-            ?: device.findObject(By.textContains("Benchmark"))
-            ?: device.findObject(By.textContains("Testing"))
-        lyricTrigger?.click()
-        Thread.sleep(800)
-
+        Thread.sleep(2_000)
         return isAudioPlaying(device)
     }
 
@@ -220,14 +163,16 @@ class PowerBenchmark {
         return total
     }
 
-    private fun resetCollectors(device: UiDevice) {
+    private fun beginCollectors(device: UiDevice) {
         runCatching {
+            // 模拟拔掉 USB 电源，让 dumpsys batterystats 正常累计 UID 级 CPU / Audio / Wakelock / mAh
+            device.executeShellCommand("dumpsys battery unplug")
             device.executeShellCommand("dumpsys batterystats --reset")
             device.executeShellCommand("dumpsys gfxinfo $packageName reset")
         }
     }
 
-    private fun logCollectedMetrics(
+    private fun endAndLogCollectors(
         device: UiDevice,
         scenario: String,
         iter: Int,
@@ -248,6 +193,10 @@ class PowerBenchmark {
         val gfxOut = runCatching {
             device.executeShellCommand("dumpsys gfxinfo $packageName")
         }.getOrDefault("")
+
+        runCatching {
+            device.executeShellCommand("dumpsys battery reset")
+        }
 
         val bsPowerMah = Regex("Uid\\s+u\\d+a\\d+\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)\\s*\\(")
             .find(bsOut)?.groupValues?.get(1)?.toDoubleOrNull() ?: -1.0
@@ -304,7 +253,7 @@ class PowerBenchmark {
     }
 
     /**
-     * 场景 1：播放页真实音频播放 + 逐字歌词 + 模糊封面（25 秒 × 2 轮）
+     * 场景 1：搜索页点播在线曲目 → 全屏播放页（音频解码 + 模糊封面 + 实时歌词，25 秒 × 2 轮）
      */
     @Test
     fun playbackLyricsPowerAndFrames() {
@@ -317,21 +266,21 @@ class PowerBenchmark {
             iterations = 2,
             setupBlock = {
                 prepareAndLaunchApp(device)
-                playbackActive = ensureLocalTrackImportedAndPlaying(device)
+                playbackActive = startOnlineTrackPlayback(device)
             }
         ) {
             iter += 1
-            resetCollectors(device)
+            beginCollectors(device)
             val startCpu = readCpuSnapshot(device)
-            // 播放 25 秒，期间轻滑歌词/页面一次确保即使未触发播放也有帧样本不报错
             val w = device.displayWidth
             val h = device.displayHeight
             Thread.sleep(10_000)
-            device.swipe(w / 2, (h * 0.65).toInt(), w / 2, (h * 0.45).toInt(), 20)
+            // 轻滑一次保证即便静态画面也有 FrameTiming 采样
+            device.swipe(w / 2, (h * 0.62).toInt(), w / 2, (h * 0.45).toInt(), 20)
             Thread.sleep(15_000)
             val endCpu = readCpuSnapshot(device)
             val playingAtEnd = isAudioPlaying(device) || playbackActive
-            logCollectedMetrics(device, "playbackLyricsPowerAndFrames", iter, startCpu, endCpu, playingAtEnd)
+            endAndLogCollectors(device, "playbackLyricsPowerAndFrames", iter, startCpu, endCpu, playingAtEnd)
         }
     }
 
@@ -352,7 +301,7 @@ class PowerBenchmark {
             }
         ) {
             iter += 1
-            resetCollectors(device)
+            beginCollectors(device)
             val startCpu = readCpuSnapshot(device)
             val w = device.displayWidth
             val h = device.displayHeight
@@ -364,7 +313,7 @@ class PowerBenchmark {
             }
             Thread.sleep(4_000)
             val endCpu = readCpuSnapshot(device)
-            logCollectedMetrics(device, "uiInteractionPowerAndFrames", iter, startCpu, endCpu, false)
+            endAndLogCollectors(device, "uiInteractionPowerAndFrames", iter, startCpu, endCpu, false)
         }
     }
 }

@@ -55,11 +55,6 @@ jobs:
           mkdir -p apks
           cp benchmark/build/outputs/apk/benchmark/*.apk apks/benchmark.apk
 
-      - name: Generate synthetic test audio, lyrics, and cover
-        run: |
-          python3 scripts/generate_test_media.py test_media
-          ls -lh test_media/
-
       - name: Download Baseline (release-0.7) and Candidate APKs
         env:
           GH_TOKEN: ${{ secrets.GH_READ_TOKEN || github.token }}
@@ -101,7 +96,6 @@ jobs:
           CAND_DIR="run_${{ github.run_id }}/candidate"
 
           SUPPRESS="NOT-PROFILEABLE,LOW-BATTERY,DEBUGGABLE,UNLOCKED"
-          OTHER_FILES="/sdcard/Download/AmeBench/bench_track.wav=test_media/bench_track.wav,/sdcard/Download/AmeBench/bench_track.lrc=test_media/bench_track.lrc,/sdcard/Download/AmeBench/bench_track.png=test_media/bench_track.png,/sdcard/Music/AmeBench/bench_track.wav=test_media/bench_track.wav,/sdcard/Music/AmeBench/bench_track.lrc=test_media/bench_track.lrc,/sdcard/Music/AmeBench/bench_track.png=test_media/bench_track.png"
 
           run_ftl() {
             local LABEL="$1"
@@ -115,7 +109,6 @@ jobs:
               --app "$APK" \
               --test apks/benchmark.apk \
               --device model="${DEV_MODEL}",version="${DEV_VER}",locale=zh_CN,orientation=portrait \
-              --other-files "$OTHER_FILES" \
               --environment-variables "^:^additionalTestOutputDir=/sdcard/Download/benchmark:androidx.benchmark.suppressErrors=${SUPPRESS}" \
               --directories-to-pull /sdcard/Download/benchmark \
               --results-dir "$RES_DIR" \
