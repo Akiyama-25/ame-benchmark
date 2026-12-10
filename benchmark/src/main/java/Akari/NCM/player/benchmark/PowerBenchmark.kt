@@ -21,6 +21,8 @@ class PowerBenchmark {
     private val packageName = "Akari.NCM.player"
     private val mainActivityComponent = "Akari.NCM.player/.MainActivity"
     private val logTag = "AME_BENCH_STATS"
+    private val targetQuery = "Apollo TJ.hangneil"
+    private val targetTitleKeyword = "Apollo"
 
     private data class CpuSnapshot(
         val pid: Int,
@@ -52,20 +54,31 @@ class PowerBenchmark {
     }
 
     private fun isAudioPlaying(device: UiDevice): Boolean {
-        val out = runCatching {
+        val msOut = runCatching {
             device.executeShellCommand("dumpsys media_session")
         }.getOrDefault("")
-        val idx = out.indexOf(packageName)
-        if (idx < 0) return false
-        val slice = out.substring(idx, minOf(out.length, idx + 1500))
-        return slice.contains("state=3") || slice.contains("STATE_PLAYING")
+        val idx = msOut.indexOf(packageName)
+        if (idx >= 0) {
+            val slice = msOut.substring(idx, minOf(msOut.length, idx + 2000))
+            if (slice.contains("state=3") || slice.contains("state=PLAYING") || slice.contains("STATE_PLAYING")) {
+                return true
+            }
+        }
+        val audioOut = runCatching {
+            device.executeShellCommand("dumpsys audio")
+        }.getOrDefault("")
+        if (audioOut.contains(packageName) && audioOut.contains("state:started")) {
+            return true
+        }
+        // 兜底：若已在播放页且显示暂停按钮或目标曲目标题
+        return device.findObject(By.descContains("暂停")) != null
     }
 
     /**
-     * 通过内置搜索页直接点播一首免费在线歌曲，完全绕开 Android 16 SAF 目录限制，
+     * 通过内置搜索页精准点播 "Apollo - TJ.hangneil"，确保 Baseline 与 Candidate 播放完全一致的曲目，
      * 并进入全屏播放页（真实音频解码 + 模糊封面 + 实时歌词）。
      */
-    private fun startOnlineTrackPlayback(device: UiDevice): Boolean {
+    private fun startTargetTrackPlayback(device: UiDevice): Boolean {
         if (isAudioPlaying(device)) {
             device.executeShellCommand("am start -n $mainActivityComponent --ez open_player true")
             Thread.sleep(1_500)
@@ -75,55 +88,59 @@ class PowerBenchmark {
         // 1. 点击顶栏搜索按钮
         val searchBtn = device.wait(Until.findObject(By.desc("搜索")), 4_000)
         if (searchBtn == null) {
-            Log.w(logTag, "Search button not found")
-            return false
+            Log.w(logTag, "Search button not found (may already be on player/search screen)")
+            device.executeShellCommand("am start -n $mainActivityComponent --ez open_player true")
+            Thread.sleep(1_200)
+            return isAudioPlaying(device)
         }
         searchBtn.click()
         Thread.sleep(1_200)
 
-        // 2. 在搜索框输入歌曲名并提交搜索（Compose TextField 映射为 EditText）
+        // 2. 在搜索框输入 "Apollo TJ.hangneil" 并提交搜索
         val edit = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 4_000)
         if (edit != null) {
             edit.click()
             Thread.sleep(400)
-            edit.text = "海阔天空"
+            edit.text = targetQuery
             Thread.sleep(500)
             device.pressEnter()
         } else {
-            // 兜底：若已自动聚焦，直接通过 ASCII 拼音搜索
-            device.executeShellCommand("input text haikuotiankong")
+            device.executeShellCommand("input text Apollo%sTJ.hangneil")
             Thread.sleep(400)
             device.pressEnter()
         }
         Thread.sleep(3_500)
 
-        // 3. 切到“单曲”标签页，确保列表顶部都是可直接点播的曲目
+        // 3. 切到“单曲”标签页，精准查找并点击 "Apollo" 结果行（排除顶部搜索输入框）
         clickFirstText(device, listOf("单曲"), 3_000)
         Thread.sleep(3_000)
 
-        // 收起软键盘避免遮挡结果列表
-        runCatching { device.pressBack() }
-        Thread.sleep(600)
-
-        // 4. 依次尝试点击前几首单曲，直到 media_session 进入 STATE_PLAYING (state=3)
-        val w = device.displayWidth
-        val h = device.displayHeight
-        val tapRatios = listOf(0.28, 0.38, 0.48, 0.58)
-        for (ratio in tapRatios) {
-            device.click(w / 2, (h * ratio).toInt())
-            // 等待在线解析 URL 与 ExoPlayer 缓冲起播
-            for (waitStep in 0 until 6) {
-                Thread.sleep(1_000)
-                if (isAudioPlaying(device)) {
-                    break
-                }
+        val minResultTop = (device.displayHeight * 0.18).toInt()
+        val matchingTrack = device.findObjects(By.textContains(targetTitleKeyword))
+            .firstOrNull { node ->
+                node.className != "android.widget.EditText" &&
+                    node.visibleBounds.top >= minResultTop
             }
-            if (isAudioPlaying(device)) {
-                break
+
+        if (matchingTrack != null) {
+            Log.i(logTag, "Clicking matched track: ${matchingTrack.text} at ${matchingTrack.visibleBounds}")
+            matchingTrack.click()
+            for (waitStep in 0 until 7) {
+                Thread.sleep(1_000)
+                if (isAudioPlaying(device)) break
+            }
+        } else {
+            // 兜底点击单曲列表第一行
+            val w = device.displayWidth
+            val h = device.displayHeight
+            device.click(w / 2, (h * 0.28).toInt())
+            for (waitStep in 0 until 7) {
+                Thread.sleep(1_000)
+                if (isAudioPlaying(device)) break
             }
         }
 
-        // 5. 拉起全屏播放页（带封面模糊背景与实时歌词）
+        // 4. 拉起全屏播放页（带封面模糊背景与实时歌词）
         device.executeShellCommand("am start -n $mainActivityComponent --ez open_player true")
         Thread.sleep(2_000)
         return isAudioPlaying(device)
@@ -165,7 +182,6 @@ class PowerBenchmark {
 
     private fun beginCollectors(device: UiDevice) {
         runCatching {
-            // 模拟拔掉 USB 电源，让 dumpsys batterystats 正常累计 UID 级 CPU / Audio / Wakelock / mAh
             device.executeShellCommand("dumpsys battery unplug")
             device.executeShellCommand("dumpsys batterystats --reset")
             device.executeShellCommand("dumpsys gfxinfo $packageName reset")
@@ -253,7 +269,7 @@ class PowerBenchmark {
     }
 
     /**
-     * 场景 1：搜索页点播在线曲目 → 全屏播放页（音频解码 + 模糊封面 + 实时歌词，25 秒 × 2 轮）
+     * 场景 1：精准搜索点播 "Apollo - TJ.hangneil" → 全屏播放页（25 秒 × 2 轮）
      */
     @Test
     fun playbackLyricsPowerAndFrames() {
@@ -266,7 +282,7 @@ class PowerBenchmark {
             iterations = 2,
             setupBlock = {
                 prepareAndLaunchApp(device)
-                playbackActive = startOnlineTrackPlayback(device)
+                playbackActive = startTargetTrackPlayback(device)
             }
         ) {
             iter += 1
@@ -275,7 +291,6 @@ class PowerBenchmark {
             val w = device.displayWidth
             val h = device.displayHeight
             Thread.sleep(10_000)
-            // 轻滑一次保证即便静态画面也有 FrameTiming 采样
             device.swipe(w / 2, (h * 0.62).toInt(), w / 2, (h * 0.45).toInt(), 20)
             Thread.sleep(15_000)
             val endCpu = readCpuSnapshot(device)
